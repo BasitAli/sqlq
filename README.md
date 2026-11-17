@@ -74,6 +74,25 @@ Nix store path; an agent can edit a checkout. Changes reach the machine only thr
 Not stopped by a read-only transaction, so the DB user must lack them: `dblink_exec` /
 `postgres_fdw` (writes in another session), `pg_terminate_backend`, `pg_read_file`, `lo_export`.
 
+## Logs
+
+One journal line per query, tagged `sqlq`:
+
+```bash
+journalctl -t sqlq -n 50                 # recent queries
+journalctl -t sqlq -f                    # follow live
+journalctl -t sqlq --since today -g error
+```
+
+```
+sqlq[4242]: caller=alice db=app-test rows=12 ms=48 sql=select ... limit 50
+sqlq[4250]: caller=alice db=app-test error='cannot execute INSERT in a read-only transaction' ms=9 sql=insert ...
+```
+
+`caller` comes from `SUDO_USER`, which sudo sets, so the agent cannot forge it. The log holds
+the SQL text (never credentials), so literals in a `WHERE` (an email, say) end up in the journal,
+readable by `wheel` / `systemd-journal`. The DB side sees `application_name = sqlq`.
+
 ## Gotchas
 
 - **A credential that fails to load is silent.** systemd never starts the unit and `systemd-run`

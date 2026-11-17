@@ -52,6 +52,16 @@ check "timeout applied"             "1min"                                      
 check "explain works"               "Seq Scan on t"                                  query local "explain select * from t"
 check "row cap"                     "truncated at 2 rows"                            query local "select generate_series(1,5)" --max-rows 2
 check "unit options not injectable" "unrecognized arguments: --property=User=root"  --property=User=root list
+marker="sqlq-log-check-$RANDOM"
+code=0; sqlq query local "select '$marker'" >/dev/null || code=$?
+[ $code -eq 0 ] && echo "ok   success exits 0" || { echo "FAIL success exited $code"; fails=$((fails + 1)); }
+code=0; sqlq query local "insert into t values (9)" >/dev/null || code=$?
+[ $code -eq 1 ] && echo "ok   refused write exits 1" || { echo "FAIL refused write exited $code"; fails=$((fails + 1)); }
+for _ in 1 2 3 4 5; do journalctl -t sqlq --since "-5min" --no-pager 2>/dev/null | grep -q "db=local rows=1 .*$marker" && break; sleep 1; done
+journalctl -t sqlq --since "-5min" --no-pager 2>/dev/null | grep -q "db=local rows=1 .*$marker" \
+  && echo "ok   query logged to journal" || { echo "FAIL no journal line for $marker"; fails=$((fails + 1)); }
+journalctl -t sqlq --since "-5min" --no-pager 2>/dev/null | grep -q "hunter2" \
+  && { echo "FAIL password in journal"; fails=$((fails + 1)); } || echo "ok   no password in journal"
 check "edit is not for the unit"    "run \`sqlq edit\` from your own terminal"       edit
 
 export PGPASSWORD=hunter2secret

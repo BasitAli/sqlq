@@ -15,14 +15,26 @@ The transaction is never committed: the connection is closed, so the server roll
 import argparse
 import csv
 import json
+import logging.handlers
 import os
 import sys
+import time
 import tomllib
 
 import psycopg
 
 CONFIG = os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "sqlq")
 LIMITS = "SET LOCAL statement_timeout = '60s'"
+# One journal line per query: `journalctl -t sqlq`. The socket path, not /dev/log, which a
+# PrivateDevices unit may not have. SQL text only, never params or credentials.
+journal = logging.getLogger("sqlq")
+try:
+    _h = logging.handlers.SysLogHandler(address="/run/systemd/journal/dev-log")
+    _h.setFormatter(logging.Formatter("sqlq: %(message)s"))
+    journal.addHandler(_h)
+except OSError:
+    pass  # no journal (e.g. outside systemd): querying still works
+journal.setLevel(logging.INFO)
 
 
 def load():
@@ -42,7 +54,19 @@ def cmd_query(dbs, a):
     if a.db not in dbs:
         sys.exit(f"sqlq: unknown database {a.db!r}; run `sqlq list`")
     sql = sys.stdin.read() if a.sql == "-" else a.sql
-    params = {k: v for k, v in dbs[a.db].items() if k != "description"}
+    t0, outcome = time.monotonic(), "error"
+    try:
+        outcome = run_query(dbs[a.db], sql, a)
+    finally:
+        ms = int((time.monotonic() - t0) * 1000)
+        caller = os.environ.get("SQLQ_CALLER", "?")
+        journal.info("caller=%s db=%s %s ms=%d sql=%s", caller, a.db, outcome, ms, " ".join(sql.split()))
+    if outcome.startswith("error"):
+        sys.exit(1)
+
+
+def run_query(db, sql, a):
+    params = {k: v for k, v in db.items() if k != "description"}
     secret = params.get("password")
     params.setdefault("connect_timeout", 10)
     params["application_name"] = "sqlq"
@@ -56,7 +80,7 @@ def cmd_query(dbs, a):
                 cur.execute(sql)
             if cur.description is None:
                 print(cur.statusmessage)
-                return
+                return f"status={cur.statusmessage!r}"
             # ponytail: client-side cursor buffers the whole result; statement_timeout bounds it
             rows = cur.fetchmany(a.max_rows + 1)
             cols = [d.name for d in cur.description]
@@ -64,7 +88,9 @@ def cmd_query(dbs, a):
             conn.close()  # never committed: server rolls back
     except psycopg.Error as e:
         msg = str(e).strip()
-        sys.exit("sqlq: " + (msg.replace(secret, "***") if secret else msg))
+        msg = msg.replace(secret, "***") if secret else msg
+        print("sqlq: " + msg, file=sys.stderr)
+        return "error=" + repr(msg.splitlines()[0] if msg else type(e).__name__)
     truncated = len(rows) > a.max_rows
     rows = rows[: a.max_rows]
     if a.json:
@@ -76,6 +102,7 @@ def cmd_query(dbs, a):
         w.writerows(rows)
     if truncated:
         print(f"sqlq: truncated at {a.max_rows} rows; add LIMIT or raise --max-rows", file=sys.stderr)
+    return f"rows={len(rows)}" + (" truncated" if truncated else "")
 
 
 def main():

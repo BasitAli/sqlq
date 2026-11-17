@@ -21,7 +21,9 @@ let
       exit 1
     fi
     rc=0
+    # SUDO_USER is set by sudo itself, so the caller cannot forge it.
     ${systemd}/bin/systemd-run --quiet --pipe --wait --collect \
+      --description=sqlq --setenv=SQLQ_CALLER="''${SUDO_USER:-?}" \
       -p DynamicUser=yes -p ProtectHome=yes -p PrivateDevices=yes \
       -p LoadCredentialEncrypted=sqlq:${cred} \
       ${sqlq}/bin/sqlq "$@" || rc=$?
