@@ -7,6 +7,53 @@ Principle for every phase: **the identity that can write must never be reachable
 Agents may hold read-only credentials (the DB role enforces read-only); write credentials live
 only inside whatever executes an *approved* change.
 
+## Phase 0.5 (next): sessions with shared state, via a socket service
+
+Agents need state across calls: `SET` parameters, a consistent snapshot, BEGIN/COMMIT. Once
+state persists, "one statement per call" no longer stops an escape (switch read-only off in
+call 1, write in call 2), so **the service owns the transaction, never the agent.**
+
+### Interface
+```
+sqlq session open <db> [--repeatable-read]   → prints session id (bound to the caller's uid)
+sqlq query --session <id> "<sql>"            → runs on that session's connection
+sqlq session list | close <id>
+sqlq query <db> "<sql>"                      → unchanged; one-shot, on a warm pooled connection
+```
+
+### Semantics
+- A session is **always inside a read-only transaction the service opened**
+  (`BEGIN [ISOLATION LEVEL REPEATABLE READ] READ ONLY; SELECT 1`, the SELECT so the snapshot is
+  taken). Each agent statement runs in a savepoint: success = `RELEASE`, error = `ROLLBACK TO`,
+  so a typo never kills the session and `SET` behaves as expected.
+- Agent `COMMIT` keeps its `SET`s and starts a new transaction (new snapshot); `ROLLBACK` reverts
+  them; `BEGIN` is a warning-only no-op. **Invariant: after every call, if the connection is no
+  longer in a transaction, the service re-opens a read-only one before replying.** (Verified
+  2026-11-19 on Postgres 18: after `COMMIT` the connection is in autocommit, so without re-arming
+  `SET default_transaction_read_only = off` + `INSERT` in later calls would write.)
+- Verified refused inside the service's read-only transaction: `SET TRANSACTION READ WRITE`,
+  `set_config('transaction_read_only','off',true)`, `SET LOCAL transaction_read_only = off`,
+  `BEGIN/START TRANSACTION READ WRITE` ("cannot set transaction read-write mode inside a
+  read-only transaction"); `SET SESSION CHARACTERISTICS ... READ WRITE` /
+  `default_transaction_read_only = off` do not override an explicit `BEGIN READ ONLY`;
+  `CREATE TEMP TABLE` refused.
+- Still one statement per call (pipeline mode), `statement_timeout` per statement.
+- Limits: idle 10 min → close (`idle_in_transaction_session_timeout` to match), max 1 h, a few
+  sessions per caller. Long snapshots hold back vacuum, and on a replica can be cancelled by
+  replication conflicts; RDS Proxy pins the connection for the session's life (fine).
+
+### Architecture (replaces sudo + systemd-run)
+- `sqlq.socket` on `/run/sqlq/sqlq.sock`, mode 0660, group `sqlq` (= `programs.sqlq.users`).
+- `sqlq.service`: socket-activated, `DynamicUser`, `LoadCredentialEncrypted` as today; holds
+  sessions + a small pool; exits when idle. `sqlq edit` restarts it after saving.
+- Caller from `SO_PEERCRED` (kernel-provided uid), logged as today; sessions bound to that uid.
+- `sqlq` CLI becomes a stdlib-only client: one JSON request line, one JSON reply. No sudo, so it
+  also works inside Claude Code's Bash sandbox (if the socket is allowed).
+- Optional later: MCP server as a second thin client (tools: list, open/close session, query);
+  holds no secrets.
+- Tests: extend `tests/run.sh` with the escape matrix above across calls, including
+  `COMMIT` then `SET default_transaction_read_only = off` then `INSERT`.
+
 ## Phase 1: RDS IAM auth for reads (removes static passwords)
 
 Pilot one **test** database end to end, then roll out.
